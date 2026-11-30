@@ -17,7 +17,7 @@ function markService(id,ok,detail){
  el.append(dot,document.createTextNode(detail));
 }
 let serviceCheckGeneration=0;
-async function probe(path,timeout=12000){const c=new AbortController();const timer=setTimeout(()=>c.abort(),timeout);try{const response=await fetch(apiUrl(path),{signal:c.signal,cache:'no-store'});if(!response.ok)throw Error('HTTP '+response.status);return await response.json();}finally{clearTimeout(timer);}}
+async function probe(path,timeout=12000){const c=new AbortController();const timer=setTimeout(()=>c.abort(),timeout);try{const response=await fetch(apiUrl(path),{signal:c.signal,cache:'no-store',credentials:'include'});if(!response.ok)throw Error('HTTP '+response.status+(response.status===401?' – prihlásenie vypršalo':''));return await response.json();}finally{clearTimeout(timer);}}
 async function checkServices(){
  const generation=++serviceCheckGeneration;
  if(!apiBase){
@@ -75,17 +75,42 @@ let selectedMetric='airTemperature',period=24,liveData=null,loading=false,loadFa
 let chartSource='both',customRange=null,showAverages=true;
 const meanOf=points=>points.length?points.reduce((sum,point)=>sum+point.value,0)/points.length:null;
 function timeWindow(){return customRange||{start:Date.now()-period*3600000,end:Date.now()};}
-let espMeasurements=[],espLoadError=false;
+let espMeasurements=[],espLoadError=false,espLatestDocument=null,espLoadMessage="";
 // Reálne polia z CouchDB; ak daný senzor chýba, nevytvárajú sa falošné hodnoty.
-const espFieldMap={airTemperature:['temperature'],airHumidity:['humidity'],airPressure:['pressure'],noiseLevel:['slm_dba','noise_dba'],airCo:['co_ppb'],airPm25:['pm25','pm2_5'],airPm10:['pm10'],airPm1:['pm1'],airPm4:['pm4'],lightIntensity:['light_lux','lux'],windSpeed:['wind_speed'],windDirection:['wind_direction'],rainGauge:['rainfall'],airNo2:['no2'],airSo2:['so2']};
+const espFieldMap={airTemperature:['temperature'],airHumidity:['humidity'],airPressure:['pressure'],noiseLevel:['slm_dba','noise_dba'],airCo:['co_ppb'],airPm25:['pm25','pm2_5'],airPm10:['pm10'],airPm1:['pm1'],airPm4:['pm4'],lightIntensity:['light_lux','lux'],gasResistance:['gas_resistance','gas'],ensEco2:['ens160_eco2'],ensTvoc:['ens160_tvoc'],ensAqi:['ens160_aqi'],ccsEco2:['ccs811_eco2','eco2'],ccsTvoc:['ccs811_tvoc','tvoc'],windSpeed:['wind_speed'],windDirection:['wind_direction'],rainGauge:['rainfall'],airNo2:['no2'],airSo2:['so2']};
 function espValue(d,key){const fields=espFieldMap[key]||[];for(const field of fields){if(d[field]!==null&&d[field]!==undefined&&d[field]!==''){const value=Number(d[field]);if(Number.isFinite(value))return value;}}return null;}
 
-function espPoints(key){const {start,end}=timeWindow();return espMeasurements.map(d=>({time:Date.parse(d.timestamp),value:espValue(d,key)})).filter(p=>Number.isFinite(p.time)&&p.value!==null&&p.time>=start&&p.time<=end).sort((a,b)=>a.time-b.time);}
+function espTime(row){
+ const raw=row.timestamp??row.received_at??null;
+ if(raw===null||raw===undefined||raw==='')return NaN;
+ if(typeof raw==='number')return Number.isFinite(raw)?(raw<1e11?raw*1000:raw):NaN;
+ if(typeof raw==='string'&&/^\d{10,13}$/.test(raw))return Number(raw)*(raw.length===10?1000:1);
+ return Date.parse(raw);
+}
+function espPoints(key){const {start,end}=timeWindow();return espMeasurements.map(d=>({time:espTime(d),value:espValue(d,key)})).filter(p=>Number.isFinite(p.time)&&p.value!==null&&p.time>=start&&p.time<=end).sort((a,b)=>a.time-b.time);}
 function espLatest(key){return espPoints(key).at(-1);}
 async function loadEspHistory(){
- if(!apiBase){espMeasurements=[];render();return;}
- try{const response=await probe('/api/devices/ESP32-001/history?hours=168',20000);if(!Array.isArray(response.measurements))throw Error('Neplatna historia');espMeasurements=response.measurements;espLoadError=false;}
- catch(e){espLoadError=true;console.warn('ESP32 history:',e);}
+ if(!apiBase){espMeasurements=[];espLatestDocument=null;espLoadMessage='Nastav HTTPS tunel API.';render();return;}
+ try{
+  const [hist,latestDoc]=await Promise.all([
+   probe('/api/devices/ESP32-001/history?hours=168',20000),
+   probe('/api/devices/ESP32-001/latest',20000).catch(()=>null)
+  ]);
+  if(!Array.isArray(hist.measurements))throw Error('API vrátilo neplatný formát histórie.');
+  espMeasurements=hist.measurements;
+  espLatestDocument=latestDoc;
+  espLoadError=false;
+  const t=latestDoc?espTime(latestDoc):NaN;
+  const age=Number.isFinite(t)?Date.now()-t:NaN;
+  if(espMeasurements.length){
+   espLoadMessage='ESP32: '+espMeasurements.length+' časovo zaradených meraní za 7 dní. Posledné: '+(Number.isFinite(t)?timeLabel(t,true):'neznámy čas')+'.';
+  }else if(latestDoc){
+   espLoadMessage='ESP32: história za 7 dní je prázdna. Posledný dostupný záznam: '+(Number.isFinite(t)?timeLabel(t,true):'bez dátumu')+(Number.isFinite(age)&&age>168*3600000?' (starší než 7 dní)':'')+'. Staršie záznamy bez času nemožno vykresliť.';
+  }else{
+   espLoadMessage='ESP32: API nevrátilo žiadne meranie pre ESP32-001.';
+  }
+ }catch(e){espLoadError=true;espLoadMessage='ESP32: načítanie zlyhalo ('+e.message+').';console.warn('ESP32 history:',e);}
+ const banner=document.getElementById('esp-data-status');if(banner)banner.textContent=espLoadMessage;
  render();if(!alertLoading&&espMeasurements.length)alertChecked=true;renderAlerts();
 }
 
@@ -95,7 +120,7 @@ const latest=key=>liveData?.measurements[key]?.points.filter(p=>p.value!==null).
 function visiblePoints(key){return(liveData?.measurements[key]?.points||[]).filter(p=>p.time>=timeWindow().start&&p.time<=timeWindow().end);}
 function render(){
  window.monitorChart.reset();
- document.getElementById('metrics').innerHTML=primaryMetrics.map(key=>{const [name,unit,p]=metricDefs[key],point=latest(key);return `<button class="metric ${key===selectedMetric?'selected':''}" data-metric="${key}" aria-pressed="${key===selectedMetric}"><span class="metrichead">${name}</span><span class="metricvalue">${point?fmt(point.value,p):'—'} <small>${unit}</small></span><span class="comparison"><b>SmartŽilina · ${stationName()}</b></span><span class="delta" style="display:block">${point?timeLabel(point.time,true):loading?'Načítavam…':key==='noiseLevel'?'Zdroj neposkytuje hluk':'Bez dostupných údajov'}</span><span class="own-pending">${espLatest(key)?'ESP32: '+fmt(espLatest(key).value,p)+' '+unit+(point?' · rozdiel: '+fmt(espLatest(key).value-point.value,p)+' '+unit:''):'ESP32: bez dát · rozdiel: —'}</span></button>`}).join('');
+ document.getElementById('metrics').innerHTML=primaryMetrics.map(key=>{const [name,unit,p]=metricDefs[key],point=latest(key),own=espLatest(key),main=own||point;return `<button class="metric ${key===selectedMetric?'selected':''}" data-metric="${key}" aria-pressed="${key===selectedMetric}"><span class="metrichead">${name}</span><span class="metricvalue">${main?fmt(main.value,p):'—'} <small>${unit}</small></span><span class="comparison"><b>${own?'ESP32 · vlastná meteostanica':'SmartŽilina · '+stationName()}</b></span><span class="delta" style="display:block">${main?timeLabel(main.time,true):loading?'Načítavam…':'Bez merania v období'}</span><span class="own-pending">${own&&point?'SmartŽilina: '+fmt(point.value,p)+' '+unit+' · rozdiel ESP32 − SmartŽilina: '+fmt(own.value-point.value,p)+' '+unit:own?'SmartŽilina: bez porovnateľnej hodnoty':point?'ESP32: bez dát v zvolenom období':'Oba zdroje bez dát'}</span></button>`}).join('');
  const picker=document.getElementById('chart-metric');picker.innerHTML=Object.entries(metricDefs).filter(([key])=>primaryMetrics.includes(key)||liveData?.measurements[key]||espMeasurements.some(d=>espValue(d,key)!==null)).map(([key,[name]])=>`<option value="${key}">${name}</option>`).join('');picker.value=selectedMetric;
  const [name,unit,precision]=metricDefs[selectedMetric];document.getElementById('chart-title').textContent=name;document.getElementById('chart-unit').textContent=`${name} (${unit})`;document.getElementById('legend-station').textContent='SmartŽilina · '+stationName();
  document.getElementById('station-source').href='https://smart.zilina.sk/environment?do=dataHistory&itemId='+selectedStation;
@@ -120,7 +145,7 @@ function render(){
    ...(smartAverage===null?[]:[`<line x1="54" y1="${y(smartAverage).toFixed(2)}" x2="974" y2="${y(smartAverage).toFixed(2)}" stroke="#0b877b" stroke-width="2" stroke-dasharray="8 5" opacity=".9" class="mean-line"/>`]),
    ...(espAverage===null?[]:[`<line x1="54" y1="${y(espAverage).toFixed(2)}" x2="974" y2="${y(espAverage).toFixed(2)}" stroke="#2e5bff" stroke-width="2" stroke-dasharray="8 5" opacity=".9" class="mean-line"/>`])
   ].join(''):'';
-  svg.innerHTML=`<desc id="chart-desc">${name}. SmartŽilina ${valid.length} meraní, ESP32 ${own.length} meraní.${showAverages?' Prerusovane ciary predstavuju priemery oboch zdrojov.':''}</desc>${grid}${averageLines}<path d="${pathFor(points,5400000)}" fill="none" stroke="#139d91" stroke-width="2.5" stroke-linejoin="round"/><path d="${pathFor(own,180000)}" fill="none" stroke="#2e5bff" stroke-width="2.5" stroke-linejoin="round"/>`;
+  svg.innerHTML=`<desc id="chart-desc">${name}. SmartŽilina ${valid.length} meraní, ESP32 ${own.length} meraní.${showAverages?' Prerusovane ciary predstavuju priemery oboch zdrojov.':''}</desc>${grid}${averageLines}<path d="${pathFor(points,5400000)}" fill="none" stroke="#139d91" stroke-width="2.5" stroke-linejoin="round"/><path d="${pathFor(own,5400000)}" fill="none" stroke="#2e5bff" stroke-width="2.5" stroke-linejoin="round"/>${own.map(p=>`<circle cx="${x(p.time).toFixed(2)}" cy="${y(p.value).toFixed(2)}" r="3.8" fill="#2e5bff"/>`).join()}`;
   window.monitorChart.update([...valid.map(point=>({...point,x:x(point.time),y:y(point.value),source:'SmartŽilina'})),...own.map(point=>({...point,x:x(point.time),y:y(point.value),source:'ESP32'}))].sort((a,b)=>a.time-b.time),{name,unit,station:stationName(),maxDistance:920/(end-begin)*2700000});
  }
  const stats=[['Priemer',a=>a.reduce((s,v)=>s+v,0)/a.length],['Minimum',a=>Math.min(...a)],['Maximum',a=>Math.max(...a)]];
@@ -195,7 +220,7 @@ function renderAlerts(){
  // Z ESP32 vyberáme vždy posledné meranie pre daný senzor, aj keď sa v medzičase iné senzory nezmenili.
  for(const key of Object.keys(alertThresholds)){
   let best=null;const fields=alertEspFields[key];
-  for(const row of espMeasurements){const time=Date.parse(row.timestamp);if(!Number.isFinite(time))continue;
+  for(const row of espMeasurements){const time=espTime(row);if(!Number.isFinite(time))continue;
    let value=null;if(fields){for(const field of fields){if(row[field]!==undefined&&row[field]!==null&&row[field]!==''&&Number.isFinite(Number(row[field]))){value=Number(row[field]);break;}}}else value=espValue(row,key);
    if(value!==null&&(!best||time>best.time))best={value,time};
   }if(best)alertAdd(alerts,'ESP32 · vlastný senzor',key,best.value,best.time,'esp32');
@@ -248,7 +273,7 @@ function openAlertDetail(a){
  for(const [name,value] of fields){const cell=document.createElement('div');cell.className='alert-dialog-stat';const small=document.createElement('span');small.textContent=name;const strong=document.createElement('strong');strong.textContent=value;cell.append(small,strong);stats.append(cell);}
  let coords=alertCoords[a.stationId]||null;let approximate=true;
  if(a.stationId==='esp32'){
-  let latestGps=null;for(const measurement of espMeasurements){const lat=Number(measurement.latitude),lon=Number(measurement.longitude),time=Date.parse(measurement.timestamp);if(measurement.latitude!=null&&measurement.longitude!=null&&Number.isFinite(lat)&&Number.isFinite(lon)&&Number.isFinite(time)&&Math.abs(lat)<=90&&Math.abs(lon)<=180&&(lat!==0||lon!==0)&&(!latestGps||time>latestGps.time))latestGps={lat,lon,time};}
+  let latestGps=null;for(const measurement of espMeasurements){const lat=Number(measurement.latitude),lon=Number(measurement.longitude),time=espTime(measurement);if(measurement.latitude!=null&&measurement.longitude!=null&&Number.isFinite(lat)&&Number.isFinite(lon)&&Number.isFinite(time)&&Math.abs(lat)<=90&&Math.abs(lon)<=180&&(lat!==0||lon!==0)&&(!latestGps||time>latestGps.time))latestGps={lat,lon,time};}
   if(latestGps){coords=[latestGps.lat,latestGps.lon];approximate=false;}else coords=[49.223831,18.738880];
  }
  document.getElementById('alert-map-note').textContent=approximate?'Poloha je orientačná, nie overené GPS súradnice.':'GPS poloha nahlásená zariadením.';

@@ -95,3 +95,6 @@
 /* OTA device reporting */
 #ota-device-progress{display:block;width:100%;height:14px;margin-top:10px;accent-color:#5266e8;}
 #ota-device-progress-text{display:block;}
+
+/* Informácia o histórii ESP32 - neskrýva chýbajúce dáta */
+.esp-data-status{margin:12px 0;padding:11px 15px;border:1px solid #b8cae3;border-radius:11px;background:#eef5ff;color:#24436e;font-size:.92rem;line-height:1.45}
